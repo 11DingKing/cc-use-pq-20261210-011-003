@@ -1,12 +1,13 @@
 import { fleet, points } from '../watershed/terrain.js';
 import { selected } from './input.js';
-import { phaseNames } from './quantities.js';
+import { claimLedger, phaseNames, tripEligibility } from './quantities.js';
 
 function checkpoints(trip, events) {
   const expected = [
     ['reserve', '预约', trip.acceptedAt],
     ['draw', '取水', trip.slot + trip.loadMinutes],
-    ['deliver', '送达', trip.slot + trip.loadMinutes + trip.route.out.minutes + trip.route.watering],
+    ['deliver', '送达', trip.drawnAt === null ? trip.slot + trip.loadMinutes + trip.route.out.minutes + trip.route.watering
+      : trip.drawnAt + trip.route.out.minutes],
     ['settle', '回井', trip.until],
   ];
   const rows = new Map(events.map(row => [row.action, row]));
@@ -33,12 +34,33 @@ function measures(trip) {
   };
 }
 
+function claimLine(day, trip) {
+  if (!trip.claim) return null;
+  const claim = day.claims[trip.claim];
+  if (!claim) return null;
+  const row = claimLedger(day).get(trip.claim);
+  const eligible = tripEligibility(day, trip);
+  return {
+    id: claim.id, group: claim.group, beds: claim.beds, deadline: claim.deadline,
+    status: claim.status, sources: claim.sources,
+    demand: row?.demand ?? 0, delivered: row?.delivered ?? 0, loaded: row?.loaded ?? 0,
+    reserved: row?.reserved ?? 0, pending: row?.pending ?? 0, open: row?.open ?? 0,
+    deliverable: eligible.deliverable, eligibleOpen: eligible.open, spare: eligible.spare,
+    surplus: eligible.surplus,
+    bases: claim.decisions ?? [],
+  };
+}
+
 function findings(trip, day) {
   if (trip.status === 'cancelled') return [{ kind: 'released', text: '预约已撤回，未扣井水。' }];
   if (trip.status === 'reserved' && day.now > trip.slot + trip.loadMinutes) {
     return [{ kind: 'window', text: '该预约取水窗口已过，井水仍为此趟保留。' }];
   }
   const result = [];
+  const claim = trip.claim ? claimLedger(day).get(trip.claim) : null;
+  if (claim && claim.over > 0) {
+    result.push({ kind: 'over', text: '核定范围内本组已收足，超出 ' + claim.over + ' 升的部分按原申报留待井边处置。' });
+  }
   if (trip.deliveredAt !== null && trip.actual < trip.liters) {
     result.push({ kind: 'short', text: '该地块的实际收水低于预约，未送足部分已恢复可承诺。' });
   }
@@ -66,6 +88,7 @@ export function settlement(day, id) {
     route: trip.route.names,
     checkpoints: checkpoints(trip, events),
     amounts: measures(trip),
+    claim: claimLine(day, trip),
     findings: findings(trip, day),
     cancelled: events.find(row => row.action === 'cancel') ?? null,
   };

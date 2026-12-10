@@ -188,3 +188,53 @@ test('路线与确认使用同一个快照，选择其他趟时不能看到同�
   assert.equal(evidence.events[0].trip,'T0001');
   assert.equal(evidence.next,null);
 }));
+
+test('申报、核定和依据走同一个版本，合计传输只在首屏之外追加', async () => withApp(async ({ get, post }) => {
+  const first = await post('declare-north', { action: 'declare', revision: 0, at: 0, plot: 'N1',
+    group: '北组', beds: [{ from: 1, to: 20 }], deadline: 330, note: '北组巡护' });
+  assert.equal(first.status, 201);
+  const north = await first.json();
+  assert.equal(north.claim.demand, 200);
+  assert.equal(north.claim.status, 'declared');
+  const second = await post('declare-south', { action: 'declare', revision: 1, at: 1, plot: 'N1',
+    group: '南组', beds: [{ from: 10, to: 30 }], deadline: 300, note: '南组巡护' });
+  const south = await second.json();
+  assert.equal(south.claim.id, 'C002');
+  const clash = await post('declare-south-again', { action: 'declare', revision: 2, at: 2, plot: 'N1',
+    group: '南组', beds: [{ from: 1, to: 2 }], deadline: 300, note: '重复申报' });
+  assert.equal(clash.status, 409);
+  assert.equal((await clash.json()).code, 'claim');
+  const covered = await post('reserve-north', { action: 'reserve', revision: 2, plot: 'N1',
+    claim: 'C001', vehicle: 'V1', slot: 2, liters: 200, note: '北组先出井' });
+  assert.equal(covered.status, 201);
+  const drawn = await post('draw-north', { action: 'draw', revision: 3, id: 'T0001', at: 3, note: '井口装水' });
+  assert.equal(drawn.status, 201);
+  const verified = await post('verify-overlap', { action: 'verify', revision: 4, at: 4,
+    left: 'C001', right: 'C002', shared: { N1: [{ from: 10, to: 19 }] }, note: '只核十床' });
+  assert.equal(verified.status, 201);
+  const body = await verified.json();
+  assert.equal(body.created.length, 1);
+  assert.deepEqual(body.decisions.map(row => row.status), ['remainder', 'remainder']);
+  assert.equal(body.decisions[0].open, 0);
+  assert.equal(body.decisions[1].open, 110);
+  const desk = await (await get('/api/desk')).json();
+  assert.equal(desk.revision, 5);
+  const sharedRow = desk.claims.find(row => row.id === body.created[0].id);
+  assert.equal(sharedRow.demand, 100);
+  assert.equal(sharedRow.loaded, 100);
+  assert.equal(sharedRow.open, 0);
+  const record = await (await get('/api/claims?claims=C001,C002,' + body.created[0].id)).json();
+  assert.equal(record.version, 5);
+  assert.deepEqual(record.claims[2].beds, body.created[0].parts.C001.concat(body.created[0].parts.C002));
+  assert.deepEqual(record.claims[2].sources, ['C001', 'C002']);
+  assert.equal(record.claims[2].open, 0);
+  assert.equal(record.claims[2].trips[0].id, 'T0001');
+  const truck = await (await get('/api/vehicle/V1')).json();
+  assert.equal(truck.trip.claim, 'C001');
+  assert.equal(truck.trip.actions[0].max, 200);
+  assert.equal(truck.trip.eligibility.claims.length, 2);
+  const absent = await get('/api/claims?claims=C900');
+  assert.equal(absent.status, 404);
+  const bad = await get('/api/claims');
+  assert.equal(bad.status, 422);
+}));

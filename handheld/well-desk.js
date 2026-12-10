@@ -1,16 +1,18 @@
 import { anchor, box, button, field, h, number, select, status, submit, table, text, time } from './dom.js';
 import { alternativesBox } from './alternatives-view.js';
 import { load, send } from './transport.js';
+import { bedsText, claimWord } from './beds.js';
 
 const reasons = {
   route: '本车无法安全往返', water: '剩余水量达不到本地块起送量',
-  out: '车辆当前未结清回井', met: '本地块实送和预约已覆盖需水',
+  out: '车辆当前未结清回井', met: '该地块实送和预约已覆盖需水',
   late: '超过到场时限或井口收班', occupied: '车辆有重叠预约',
 };
 
 const liters = value => value + ' 升';
 const rowLink = id => anchor('/settlement?trip=' + encodeURIComponent(id), id);
 const action = (fields, defaults = {}) => Object.assign(defaults, Object.fromEntries(fields));
+const issued = id => anchor('/claims?claims=' + encodeURIComponent(id), id);
 
 function figures(info) {
   const headings = { stock: '井内实量', usable: '可预约', reserved: '待取水', cargo: '当前车载',
@@ -20,6 +22,15 @@ function figures(info) {
 }
 
 function need(info) {
+  if (info.claims.length) {
+    return table('巡护申报与需水办理', ['申报', '巡护组', '地块', '苗床', '截止', '状态',
+      '需求', '已实送', '已装/在途', '待取预留', '待办', '可预约', '可释放', '超量已装'],
+    info.claims.map(row => [issued(row.id), row.group, row.name, bedsText(row.beds), time(row.deadline),
+      claimWord(row.status) + (row.suspected?.length ? '（疑与 ' + row.suspected.join('、') + ' 重合）' : ''),
+      liters(row.demand), liters(row.delivered), liters(row.loaded),
+      liters(row.reserved), liters(row.pending), liters(row.open),
+      liters(row.spare), liters(row.over)]));
+  }
   return table('地块需水与办理进度', ['地块', '阶段', '旱情', '本日需求', '已承诺', '实送', '尚可预约'],
     info.plots.map(plot => [plot.name, plot.phase, plot.dryness, liters(plot.target), liters(plot.promised),
       liters(plot.delivered), liters(plot.open)]));
@@ -27,18 +38,27 @@ function need(info) {
 
 function trips(info) {
   if (!info.trips.length) return text('本班还没有已登记任务。');
-  return table('本班任务', ['任务', '车辆', '地块', '状态', '计划', '约定', '实送', '回井', '损耗', '路线'],
-    info.trips.map(trip => [rowLink(trip.id), trip.display, trip.plotName, trip.phase,
+  return table('本班任务', ['任务', '车辆', '地块', '申报', '状态', '计划', '约定', '实送', '回井', '损耗'],
+    info.trips.map(trip => [rowLink(trip.id), trip.display, trip.plotName,
+      trip.claim ? issued(trip.claim) : '—', trip.phase,
       time(trip.slot) + '—' + time(trip.until), liters(trip.liters), liters(trip.actual),
-      liters(trip.returned), liters(trip.loss), anchor('/map?trip=' + trip.id, '查看')]));
+      liters(trip.returned), liters(trip.loss)]));
 }
 
-function evaluateLine(view, plot, vehicle) {
-  return view.choices.find(row => row.plot === plot.value && row.vehicle === vehicle.value);
+function evaluateLine(view, pick, vehicle) {
+  const [kind, id] = pick.value.split(':');
+  return view.choices.find(row => row.vehicle === vehicle.value
+    && (kind === 'claim' ? row.claim === id : !row.claim && row.plot === id));
 }
 
 function editor(info, first, reload, signal) {
-  const pick = select('plot', info.plots.map(row => [row.id, row.name]), first.recommendation?.plot);
+  const openClaims = info.claims.filter(row => row.eligible);
+  const pick = select('target', [
+    ...info.plots.filter(plot => !info.claims.some(row => row.plot === plot.id))
+      .map(row => ['plot:' + row.id, row.name]),
+    ...openClaims.map(row => ['claim:' + row.id, row.name + ' · ' + row.group + '（苗床 ' + bedsText(row.beds) + '）']),
+  ], first.recommendation ? (first.recommendation.claim ? 'claim:' + first.recommendation.claim
+    : 'plot:' + first.recommendation.plot) : undefined);
   const truck = select('vehicle', info.vehicles.map(row => [row.id, row.name]), first.recommendation?.vehicle);
   const from = number('from', first.from, info.minute, 1440);
   const amount = number('liters', first.recommendation?.capacity ?? 0, 0, 0);
@@ -57,12 +77,13 @@ function editor(info, first, reload, signal) {
     amount.max = live ? choice.capacity : 0;
     amount.value = live ? choice.capacity : 0;
     confirm.disabled = !live || current.from !== Number(from.value) || current.revision !== info.revision;
-    explanation.replaceChildren(choice?.reason
+    explanation.replaceChildren(...[choice?.reason
       ? status(reasons[choice.reason], true)
-      : h('p', {}, '取水 ' + time(choice.at) + ' · 预计回井 ' + time(choice.end)
+      : h('p', {}, choice.name + ' · ' + time(choice.at) + ' · 预计回井 ' + time(choice.end)
         + ' · 可约 ' + liters(choice.minimum) + ' 至 ' + liters(choice.capacity)),
     choice?.conflict && text('与 ' + choice.conflict + ' 让开车辆占用后，建议取水时间已顺延。'),
-    choice?.route && text('推荐路线：' + choice.route.names.join(' → ')));
+    choice?.legs && text('去程 ' + choice.legs[0] + ' 分钟 · 回程 ' + choice.legs[1] + ' 分钟。'),
+    choice?.cutoff && text('到场时限 ' + time(choice.cutoff) + '。')].filter(Boolean));
   }
   render();
 
@@ -80,14 +101,17 @@ function editor(info, first, reload, signal) {
     } finally { check.disabled = false; }
   });
   const form = h('form', {},
-    h('div', { class: 'field-grid' }, field('目标地块', pick), field('调度车辆', truck), field('起始分钟', from),
+    h('div', { class: 'field-grid' }, field('目标地块或申报', pick), field('调度车辆', truck), field('起始分钟', from),
       field('预约水量（升）', amount), field('预约说明', reason)),
     explanation, h('div', { class: 'actions' }, check, confirm), feedback);
   submit(form, confirm, async data => {
     const choice = evaluateLine(current, pick, truck);
-    const values = action(data, { revision: current.revision, action: 'reserve', slot: choice.at });
+    const [kind, id] = pick.value.split(':');
+    const values = action(data, { revision: current.revision, action: 'reserve', slot: choice.at,
+      ...(kind === 'claim' ? { claim: id } : { plot: id }) });
     values.liters = Number(values.liters);
     delete values.from;
+    delete values.target;
     try {
       const result = await send(values);
       if (!signal.aborted) await reload('已创建预约 ' + result.body.id);
@@ -96,6 +120,26 @@ function editor(info, first, reload, signal) {
     }
   });
   return box(h('h2', {}, '预约补水'), form);
+}
+
+// 申报与核定表单按需加载，井边首屏只带账目和预约。
+function adminBox(info, reload, signal) {
+  const panel = h('div');
+  const details = h('details', {}, h('summary', {}, '巡护申报与核定'), panel);
+  let loaded = false;
+  details.addEventListener('toggle', async () => {
+    if (!details.open || loaded) return;
+    loaded = true;
+    try {
+      const { declarations, verification } = await import('./claim-admin.js');
+      if (signal.aborted) return;
+      panel.replaceChildren(declarations(info, reload, signal), verification(info, reload, signal));
+    } catch (error) {
+      loaded = false;
+      if (!signal.aborted) panel.replaceChildren(status(error.message, true));
+    }
+  });
+  return h('div', {}, details);
 }
 
 function cancellations(info, reload, signal) {
@@ -129,7 +173,7 @@ export async function show(main, signal) {
       message ? status(message) : null, figures(info), box(need(info)), alternativesBox(info, choices), editor(info, choices, refresh, signal),
       box(h('h2', {}, '值勤入口'),
         h('div', { class: 'actions' }, info.vehicles.map(row => anchor('/mobile/' + row.id, row.name)), manual)),
-      box(trips(info)), cancellations(info, refresh, signal)].filter(Boolean));
+      box(trips(info)), cancellations(info, refresh, signal), adminBox(info, refresh, signal)].filter(Boolean));
     main.replaceChildren(station);
   }
   await refresh();

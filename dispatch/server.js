@@ -7,7 +7,7 @@ import { ensure, Refusal } from './input.js';
 import { register } from './register.js';
 
 const assets = /^\/static\/[a-zA-Z0-9_-]+\.js$/;
-const entry = /^\/(?:mobile\/[A-Z][0-9]|map|history|settlement)?$/;
+const entry = /^\/(?:mobile\/[A-Z][0-9]|map|history|settlement|claims)?$/;
 
 function reply(res, status, content, headers = {}) {
   const type = headers['Content-Type'] ?? 'application/json; charset=utf-8';
@@ -55,6 +55,15 @@ function query(store, req, res, path, params) {
   }
   if (path === '/api/desk') return reply(res, 200, store.desk());
   if (path === '/api/options') return reply(res, 200, store.allocation(opt(params, 'from')));
+  if (path === '/api/claims') {
+    const ids = (params.get('claims') ?? '').split(',').filter(Boolean);
+    if (!ids.length || ids.length > 8 || ids.some(id => !/^C[0-9]{3,6}$/.test(id))) {
+      throw new Refusal('claim', '请给出 1 至 8 个有效申报号', 422);
+    }
+    const record = store.claims(ids);
+    if (!record) throw new Refusal('claim', '找不到该申报', 404);
+    return reply(res, 200, record);
+  }
   const trip = params.get('trip');
   if (path === '/api/settlement') return reply(res, 200, store.settlement(trip));
   if (path === '/api/map') return reply(res, 200, store.routes(trip));

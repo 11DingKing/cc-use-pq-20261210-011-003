@@ -1,10 +1,11 @@
-import { anchor, box, button, field, h, number, status, submit, time } from './dom.js';
+import { anchor, box, button, field, h, number, status, submit, table, text, time } from './dom.js';
 import { api, send } from './transport.js';
+import { bedsText, claimWord, liters } from './beds.js';
 
 function actionForm(snapshot, step, submitAction) {
   const timeBox = number('at', step.from, step.from, step.to ?? 1440);
   const remark = h('input', { name: 'note', maxlength: 100, required: true });
-  const amount = step.key ? number('liters', step.max, 0, step.max) : null;
+  const amount = step.key ? number('liters', step.max, step.min ?? 0, step.max) : null;
   const go = button(step.name, 'submit');
   const form = h('form', {},
     field('现场分钟', timeBox),
@@ -18,6 +19,44 @@ function actionForm(snapshot, step, submitAction) {
   return form;
 }
 
+// 取水后资格可能随井边核定变化：已装实物与还能释放的预留分开显示。
+function claimBox(trip) {
+  const rows = trip.eligibility?.claims ?? [];
+  if (!trip.claim) return null;
+  const head = table('本趟核定范围', ['申报', '巡护组', '苗床', '截止', '状态', '需求', '已实送', '已装/在途', '待取预留'],
+    rows.map(row => [row.id, row.group, bedsText(row.beds), time(row.deadline), claimWord(row.status),
+      liters(row.demand), liters(row.delivered), liters(row.loaded), liters(row.reserved)]));
+  const step = trip.actions[0];
+  if (trip.status === 'reserved') {
+    // 尚未出井时只谈预留：核定缩小的部分可释放，不能借机多装。
+    const take = Math.min(trip.liters, trip.eligibility.pending);
+    const release = Math.max(0, trip.liters - take);
+    return box(h('h2', {}, '核定范围与收水资格'), head,
+      h('dl', { class: 'inline' }, [
+        ['本趟预留', liters(trip.liters)],
+        ['核定后可收', liters(take)],
+        ['可释放预留', liters(release)],
+      ].map(([name, value]) => h('div', {}, h('dt', {}, name), h('dd', {}, value)))),
+      release > 0
+        ? status('核定范围已缩小 ' + liters(release) + '，请由井边撤回后按新范围另约。', true)
+        : text('取水后井边会按实际收水核减待办。'));
+  }
+  const held = step?.held ?? trip.cargo;
+  const canSend = step?.max ?? Math.min(trip.cargo, trip.eligibility.deliverable);
+  const beyond = Math.max(0, held - trip.eligibility.pending);
+  return box(h('h2', {}, '核定范围与收水资格'), head,
+    h('dl', { class: 'inline' }, [
+      ['本趟已装实物', liters(held)],
+      ['当前收水资格', liters(trip.eligibility.pending)],
+      ['能办的实送', liters(canSend)],
+      ['已装但核定范围外', liters(beyond)],
+      ['还能释放的预留', liters(trip.eligibility.spare ?? 0)],
+    ].map(([name, value]) => h('div', {}, h('dt', {}, name), h('dd', {}, value)))),
+    text(beyond > 0
+      ? '本趟多装 ' + liters(beyond) + ' 不在当前核定范围，回井前不得改作其他申报。'
+      : '本趟可送量按当前核定范围封顶，未取水的预留仍可由井边释放。'));
+}
+
 function tripCard(snapshot, submitAction) {
   const trip = snapshot.trip;
   if (!trip) return box(h('h2', {}, '暂无待办'), h('p', {}, '井边完成预约后会在此显示。'));
@@ -26,6 +65,7 @@ function tripCard(snapshot, submitAction) {
       ['预约', trip.liters + ' 升'], ['车载', trip.cargo + ' 升'], ['实送', trip.actual + ' 升'], ['取水窗口', time(trip.slot)],
     ].map(([name, value]) => h('div', {}, h('dt', {}, name), h('dd', {}, value)))),
     h('p', { class: 'minor' }, trip.route.join(' → ')),
+    claimBox(trip),
     trip.actions[0]?.to !== undefined && h('p', { class: 'minor' },
       '本趟可从 ' + time(trip.actions[0].from) + ' 取水，最迟 ' + time(trip.actions[0].to) + '。'),
     trip.actions.length ? actionForm(snapshot, trip.actions[0], submitAction)
@@ -114,7 +154,7 @@ export async function mobile(main, vehicle, signal) {
     if (busy) return;
     reload.disabled = true;
     try {
-      await refresh();
+      await refresh(true);
       if (pending) {
         pendingMessage('已核对最新井边任务，仍可重试先前的办理并查询原回执。');
       } else {

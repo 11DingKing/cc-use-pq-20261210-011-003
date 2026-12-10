@@ -1,10 +1,11 @@
 import { areas, fleet, points, station } from '../watershed/terrain.js';
-import { authorizeReservation } from './candidates.js';
-import { actionNames, continuing, verifyAmounts } from './quantities.js';
+import { authorizeReservation, claimOptions, declareClaim, verifyClaims } from './candidates.js';
+import { actionNames, bedsText, claimLedger, continuing, tripEligibility, verifyAmounts } from './quantities.js';
 import { ensure, integer, note, revision } from './input.js';
 
 export function freshDay() {
-  return { revision: 0, now: 0, stock: station.water, next: 1, trips: {}, events: [] };
+  return { revision: 0, now: 0, stock: station.water, next: 1, nextClaim: 1,
+    claims: {}, trips: {}, events: [] };
 }
 
 function runState(trip, needed) {
@@ -15,23 +16,33 @@ function atTime(day, raw) {
 }
 
 const commands = {
+  declare(day, raw) {
+    atTime(day, raw);
+    const { claim, amount } = declareClaim(day, raw);
+    return { subject: claim, amount };
+  },
+  verify(day, raw) {
+    atTime(day, raw);
+    const { plan, created } = verifyClaims(day, raw);
+    return { subject: plan.left, amount: 0, plan, created };
+  },
   reserve(day, raw) {
     const options = authorizeReservation(day, raw);
     const id = 'T' + String(day.next++).padStart(4, '0');
     const trip = {
-      id, plot: options.plot, vehicle: options.vehicle, liters: raw.liters,
+      id, plot: options.plot, claim: options.claim ?? null, vehicle: options.vehicle, liters: raw.liters,
       slot: options.at, until: options.end, route: options.route, loadMinutes: options.load,
       status: 'reserved', acceptedAt: day.now, at: day.now, drawnAt: null, deliveredAt: null,
       cargo: 0, actual: 0, returned: 0, loss: 0,
     };
     day.trips[id] = trip;
-    return { trip, amount: trip.liters };
+    return { subject: trip, amount: trip.liters };
   },
   cancel(day, raw, trip) {
     runState(trip, 'reserved');
     atTime(day, raw);
     trip.status = 'cancelled';
-    return { trip, amount: trip.liters };
+    return { subject: trip, amount: trip.liters };
   },
   draw(day, raw, trip) {
     runState(trip, 'reserved');
@@ -42,23 +53,28 @@ const commands = {
       && continuing.has(row.status) && row.status !== 'reserved');
     ensure(!busy, 'occupied', '车辆仍承担上一趟补水', 409, { trip: busy?.id });
     ensure(day.stock >= trip.liters, 'stock', '井边实物不足', 409);
+    const eligibility = tripEligibility(day, trip);
+    ensure(eligibility.open >= trip.liters, 'claim',
+      '核定后本趟申报只剩 ' + eligibility.open + ' 升可收，请由井边撤回后按新范围另约', 409, { eligibility });
     trip.drawnAt = raw.at;
     trip.cargo = trip.liters;
     day.stock -= trip.liters;
     trip.status = 'loaded';
-    return { trip, amount: trip.liters };
+    return { subject: trip, amount: trip.liters };
   },
   deliver(day, raw, trip) {
     runState(trip, 'loaded');
     const at = atTime(day, raw);
-    const actual = integer(raw.actual, '交收水量', 0, trip.cargo);
+    const eligibility = tripEligibility(day, trip);
+    const cap = Math.min(trip.cargo, eligibility.deliverable);
+    const actual = integer(raw.actual, '交收水量', 0, cap);
     ensure(at >= trip.drawnAt + trip.route.out.minutes, 'early', '预计尚未到达地块', 409,
       { earliest: trip.drawnAt + trip.route.out.minutes });
     trip.status = 'delivered';
     trip.actual = actual;
     trip.cargo -= actual;
     trip.deliveredAt = at;
-    return { trip, amount: actual };
+    return { subject: trip, amount: actual };
   },
   settle(day, raw, trip) {
     runState(trip, 'delivered');
@@ -71,30 +87,69 @@ const commands = {
     trip.status = 'closed';
     trip.cargo = 0;
     day.stock += back;
-    return { trip, amount: back };
+    return { subject: trip, amount: back };
   },
 };
+
+export function claimView(day, claimId) {
+  const claim = day.claims?.[claimId];
+  if (!claim) return null;
+  const ledger = claimLedger(day);
+  const row = ledger.get(claimId);
+  return {
+    id: claim.id, plot: claim.plot, name: points[claim.plot].name, group: claim.group,
+    beds: claim.beds, status: claim.status, deadline: claim.deadline, sources: claim.sources ?? [],
+    demand: row?.demand ?? 0, delivered: row?.delivered ?? 0, loaded: row?.loaded ?? 0,
+    reserved: row?.reserved ?? 0, pending: row?.pending ?? 0, open: row?.open ?? 0,
+    spare: row?.spare ?? 0, over: row?.over ?? 0,
+  };
+}
 
 export function record(input, raw) {
   revision(raw.revision, input.revision);
   ensure(Object.hasOwn(commands, raw.action), 'action', '不支持这项办理', 404);
   const reason = note(raw.note);
-  const trip = raw.action === 'reserve' ? undefined : Object.hasOwn(input.trips, raw.id) && input.trips[raw.id];
-  ensure(raw.action === 'reserve' || trip, 'trip', '找不到该趟补水任务', 404);
+  const claimActions = raw.action === 'declare' || raw.action === 'verify';
+  const trip = raw.action === 'reserve' || claimActions ? undefined
+    : Object.hasOwn(input.trips, raw.id) && input.trips[raw.id];
+  ensure(raw.action === 'reserve' || claimActions || trip, 'trip', '找不到该趟补水任务', 404);
 
   const day = structuredClone(input);
-  const { trip: changed, amount } = commands[raw.action](day, raw, trip ? day.trips[trip.id] : undefined);
+  const outcome = commands[raw.action](day, raw, trip ? day.trips[trip.id] : undefined);
   day.revision++;
   day.now = raw.action === 'reserve' ? day.now : raw.at;
-  changed.at = day.now;
   const report = verifyAmounts(day);
-  const entry = {
-    seq: day.revision, trip: changed.id, action: raw.action, label: actionNames[raw.action], at: day.now,
-    plot: points[changed.plot].name, vehicle: fleet[changed.vehicle].name,
-    amount, status: changed.status, note: reason, available: report.usable,
-    inTransit: report.onTruck, accounted: report.ledgerWater,
+  const subject = outcome.subject;
+  const isTrip = Object.hasOwn(day.trips, subject.id);
+  if (isTrip) subject.at = day.now;
+  const event = {
+    seq: day.revision, action: raw.action, label: actionNames[raw.action], at: day.now,
+    trip: isTrip ? subject.id : null,
+    claim: !isTrip ? subject.id : subject.claim ?? null,
+    plot: points[subject.plot].name,
+    vehicle: isTrip ? fleet[subject.vehicle].name : '井边',
+    amount: outcome.amount, status: subject.status, note: reason,
+    available: report.usable, inTransit: report.onTruck, accounted: report.ledgerWater,
+    scope: raw.action === 'verify'
+      ? Object.entries(raw.shared).map(([plot, beds]) => points[plot].name + ' ' + bedsText(beds)).join('；')
+      : raw.action === 'declare' ? bedsText(subject.beds) : null,
+    groups: raw.action === 'declare' ? subject.group
+      : raw.action === 'verify' ? [outcome.plan.left.group, outcome.plan.right.group].join(' / ') : null,
   };
-  day.events.push(entry);
-  return { day, receipt: { revision: day.revision, id: changed.id,
-    plot: areas[changed.plot].id, status: changed.status, event: entry } };
+  day.events.push(event);
+  const receipt = {
+    revision: day.revision, id: subject.id, plot: areas[subject.plot].id,
+    status: subject.status, event,
+  };
+  if (isTrip) {
+    receipt.claim = subject.claim ? claimView(day, subject.claim) : null;
+    receipt.eligibility = tripEligibility(day, subject);
+  } else if (raw.action === 'verify') {
+    receipt.created = outcome.created;
+    receipt.decisions = [raw.left, raw.right].map(id => claimView(day, id));
+    receipt.available = claimOptions(day).filter(row => row.eligible);
+  } else {
+    receipt.claim = claimView(day, subject.id);
+  }
+  return { day, receipt };
 }

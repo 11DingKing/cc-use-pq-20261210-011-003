@@ -4,8 +4,8 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { test } from 'node:test';
 import { freshDay, record } from '../dispatch/shift.js';
-import { totals, verifyAmounts } from '../dispatch/quantities.js';
-import { deskSnapshot, evidenceCsv, historyPage, vehicleSnapshot } from '../dispatch/readout.js';
+import { claimDemand, totals, verifyAmounts } from '../dispatch/quantities.js';
+import { claimRecord, deskSnapshot, evidenceCsv, historyPage, vehicleSnapshot } from '../dispatch/readout.js';
 import { settlement } from '../dispatch/settlement.js';
 import { register } from '../dispatch/register.js';
 
@@ -217,4 +217,196 @@ test('守恒校验会揭示独立修改井水而未记录任何交收', () => {
   const plan = book();
   plan.trips.T0001.liters = 1400;
   assert.throws(() => verifyAmounts(plan), { code:'stock' });
+});
+
+const declare = (day, fields = {}) => record(day, {
+  revision: day.revision, action:'declare', at: 0, plot:'N1', group:'北组',
+  beds:[{ from:1, to:20 }], deadline:330, note:'巡护组申报', ...fields,
+}).day;
+
+test('巡护申报按苗床记需水，不占井水；核定只注销确认重合的苗床', () => {
+  let day = freshDay();
+  day = record(day, { revision:0, action:'declare', at:0, plot:'N1', group:'北组',
+    beds:[{ from:1, to:20 }], deadline:330, note:'北组巡护' }).day;
+  day = record(day, { revision:1, action:'declare', at:0, plot:'N1', group:'南组',
+    beds:[{ from:10, to:30 }], deadline:300, note:'南组巡护' }).day;
+  const declared = deskSnapshot(day);
+  assert.equal(declared.claims.length, 2);
+  assert.equal(declared.claims[0].demand, 200);
+  assert.equal(declared.claims[1].demand, 210);
+  assert.deepEqual(declared.claims[0].suspected, ['C002']);
+  assert.equal(totals(day).stock, 1320);
+  assert.equal(totals(day).reserved, 0);
+  const plan = record(day, { revision:2, action:'verify', at:2, left:'C001', right:'C002',
+    shared:{ N1:[{ from:10, to:20 }] }, note:'两组共同保苗' });
+  const verified = plan.day;
+  assert.deepEqual(plan.receipt.created.map(row => row.id), ['C003']);
+  const created = verified.claims.C003;
+  assert.equal(created.status, 'approved');
+  assert.equal(claimDemand(created), 110);
+  assert.deepEqual(created.sources, ['C001','C002']);
+  assert.deepEqual(verified.claims.C001.beds, [{ from:1, to:9 }]);
+  assert.deepEqual(verified.claims.C002.beds, [{ from:21, to:30 }]);
+  assert.equal(claimDemand(verified.claims.C001), 90);
+  assert.equal(claimDemand(verified.claims.C002), 100);
+  assert.equal(verified.claims.C001.status, 'remainder');
+  assert.equal(plan.receipt.created.length, 1);
+  assert.equal(plan.receipt.decisions[1].open, 100);
+  assert.equal(plan.receipt.created[0].parts.C001[0].from, 10);
+});
+
+test('没有第二组确认的疑似重合不做注销，单独一组仍按自己的截止时间办理', () => {
+  let day = freshDay();
+  day = record(day, { revision:0, action:'declare', at:0, plot:'N1', group:'北组',
+    beds:[{ from:1, to:20 }], deadline:330, note:'北组巡护' }).day;
+  day = record(day, { revision:1, action:'declare', at:0, plot:'N1', group:'南组',
+    beds:[{ from:10, to:30 }], deadline:300, note:'南组巡护' }).day;
+  assert.throws(() => record(day, { revision:2, action:'verify', at:2, left:'C001', right:'C002',
+    shared:{ N1:[{ from:1, to:9 }] }, note:'只核一组' }), { code:'scope' });
+  assert.throws(() => record(day, { revision:2, action:'verify', at:2, left:'C001', right:'C002',
+    shared:{ N1:[{ from:10, to:20 }], N2:[{ from:1, to:4 }] }, note:'捎带没核的地块' }), { code:'scope' });
+  assert.throws(() => record(day, { revision:2, action:'verify', at:2, left:'C001', right:'C002',
+    shared:{ N1:[{ from:1, to:20 }] }, note:'核成整片' }), { code:'scope' });
+  const untouched = record(day, { revision:2, action:'reserve', plot:'N1', claim:'C002', vehicle:'V1',
+    slot:0, liters:210, note:'南组先约自己那片' }).day;
+  assert.equal(untouched.trips.T0001.claim, 'C002');
+  assert.equal(totals(untouched).byClaim.C001.open, 200);
+  assert.equal(totals(untouched).byClaim.C002.open, 0);
+});
+
+test('出井后才核定：车手看到当前资格与可办实送，井边分开实际收水和可释放预留', () => {
+  let day = freshDay();
+  day = record(day, { revision:0, action:'declare', at:0, plot:'N1', group:'北组',
+    beds:[{ from:1, to:20 }], deadline:330, note:'北组巡护' }).day;
+  day = record(day, { revision:1, action:'declare', at:0, plot:'N1', group:'南组',
+    beds:[{ from:10, to:30 }], deadline:300, note:'南组巡护' }).day;
+  day = record(day, { revision:2, action:'reserve', claim:'C001', vehicle:'V1', slot:0, liters:200,
+    note:'北组首趟' }).day;
+  day = record(day, { revision:3, action:'draw', id:'T0001', at:3, note:'井口装水' }).day;
+  assert.equal(vehicleSnapshot(day,'V1').trip.eligibility.open, 200);
+  const late = record(day, { revision:4, action:'verify', at:5, left:'C001', right:'C002',
+    shared:{ N1:[{ from:10, to:19 }] }, note:'出井后补核定' });
+  day = late.day;
+  const view = vehicleSnapshot(day,'V1').trip;
+  assert.equal(view.claim, 'C001');
+  assert.equal(view.eligibility.open, 200);
+  assert.equal(view.actions[0].max, 200);
+  assert.equal(view.actions[0].held, 200);
+  const desk = deskSnapshot(day);
+  const north = desk.claims.find(row => row.id === 'C001');
+  assert.equal(north.demand, 100);
+  assert.equal(north.loaded, 100);
+  assert.equal(north.open, 0);
+  assert.equal(desk.claims.find(row => row.id === 'C003').open, 0);
+  assert.equal(desk.claims.find(row => row.id === 'C003').loaded, 100);
+  assert.equal(desk.figures.usable, 1320 - 200);
+  assert.throws(() => record(day, { revision:5, action:'deliver', id:'T0001', at:35, actual:201,
+    note:'超过车载实物' }), { code:'number' });
+  const partial = record(day, { revision:5, action:'deliver', id:'T0001', at:35, actual:120,
+    note:'只能先浇一部分' }).day;
+  assert.equal(totals(partial).byClaim.C001.delivered, 100);
+  assert.equal(totals(partial).byClaim.C003.delivered, 20);
+  assert.equal(totals(partial).byClaim.C003.open, 80);
+  assert.equal(deskSnapshot(partial).figures.cargo, 80);
+  assert.equal(vehicleSnapshot(partial,'V1').trip.actions[0].max, 80);
+});
+
+test('实际只浇一部分时，井边从处置和收水判断欠水，原申请人查得后续承诺与依据', () => {
+  let day = freshDay();
+  day = record(day, { revision:0, action:'declare', at:0, plot:'N1', group:'北组',
+    beds:[{ from:1, to:20 }], deadline:330, note:'北组巡护' }).day;
+  day = record(day, { revision:1, action:'declare', at:0, plot:'N1', group:'南组',
+    beds:[{ from:10, to:30 }], deadline:300, note:'南组巡护' }).day;
+  day = record(day, { revision:2, action:'verify', at:0, left:'C001', right:'C002',
+    shared:{ N1:[{ from:10, to:20 }] }, note:'共同保苗十一床' }).day;
+  assert.deepEqual(day.claims.C001.beds, [{ from:1, to:9 }]);
+  day = record(day, { revision:3, action:'reserve', claim:'C003', vehicle:'V2', slot:0, liters:110,
+    note:'共同保苗首趟' }).day;
+  day = record(day, { revision:4, action:'draw', id:'T0001', at:3, note:'大车装水' }).day;
+  day = record(day, { revision:5, action:'deliver', id:'T0001', at:50, actual:80,
+    note:'只浇到一部分' }).day;
+  assert.equal(totals(day).byClaim.C003.delivered, 80);
+  const statement = settlement(day,'T0001');
+  assert.equal(statement.claim.id, 'C003');
+  assert.equal(statement.claim.demand, 110);
+  assert.equal(statement.claim.delivered, 80);
+  assert.equal(statement.claim.open, 30);
+  assert.equal(statement.amounts.deficit, 30);
+  const recordRows = claimRecord(day, ['C001','C002','C003']);
+  const shared = recordRows.find(row => row.id === 'C003');
+  assert.equal(shared.decisions[0].kind, 'verified');
+  assert.deepEqual(shared.decisions[0].shared, [{ from:10, to:20 }]);
+  assert.deepEqual(shared.sources, ['C001','C002']);
+  const north = recordRows.find(row => row.id === 'C001');
+  assert.deepEqual(north.beds, [{ from:1, to:9 }]);
+  assert.equal(north.decisions[0].into[0], 'C003');
+  assert.equal(shared.decisions[0].parts.C001[0].from, 10);
+  assert.equal(settlement(day,'T0001').amounts.loaded, 110);
+  assert.equal(totals(day).byClaim.C003.open, 30);
+});
+
+test('只核实部分范围时，未核对的疑似重合保持待办，可继续单独预约', () => {
+  let day = freshDay();
+  day = record(day, { revision:0, action:'declare', at:0, plot:'N1', group:'北组',
+    beds:[{ from:1, to:20 }], deadline:330, note:'北组巡护' }).day;
+  day = record(day, { revision:1, action:'declare', at:0, plot:'N1', group:'南组',
+    beds:[{ from:10, to:30 }], deadline:300, note:'南组巡护' }).day;
+  day = record(day, { revision:2, action:'declare', at:0, plot:'N2', group:'东组',
+    beds:[{ from:1, to:10 }], deadline:425, note:'东组巡护' }).day;
+  day = record(day, { revision:3, action:'reserve', claim:'C001', vehicle:'V1', slot:0, liters:200,
+    note:'北组全床' }).day;
+  day = record(day, { revision:4, action:'draw', id:'T0001', at:3, note:'井口装水' }).day;
+  // 只核北梁十床，西坡的申报保持原需水和截止时间，不能顺手注销。
+  day = record(day, { revision:5, action:'verify', at:5, left:'C001', right:'C002',
+    shared:{ N1:[{ from:10, to:19 }] }, note:'只核北梁' }).day;
+  const east = deskSnapshot(day).claims.find(row => row.id === 'C003');
+  assert.equal(east.demand, 100);
+  assert.equal(east.deadline, 425);
+  assert.equal(east.status, 'declared');
+  assert.equal(east.open, 100);
+  const north = deskSnapshot(day).claims.find(row => row.id === 'C001');
+  assert.equal(north.demand, 100);
+  assert.equal(north.loaded, 100);
+  assert.equal(deskSnapshot(day).claims.find(row => row.id === 'C004').loaded, 100);
+  const eastBooked = record(day, { revision:6, action:'reserve', claim:'C003', vehicle:'V2',
+    slot:120, liters:100, note:'东组自约' }).day;
+  assert.equal(eastBooked.trips.T0002.claim, 'C003');
+  assert.equal(totals(eastBooked).byClaim.C003.reserved, 100);
+});
+
+test('核定缩到整片重合时，出井多装的实物记入超量并随回井处置', () => {
+  let day = freshDay();
+  day = record(day, { revision:0, action:'declare', at:0, plot:'N1', group:'北组',
+    beds:[{ from:1, to:20 }], deadline:330, note:'北组巡护' }).day;
+  day = record(day, { revision:1, action:'declare', at:0, plot:'N1', group:'南组',
+    beds:[{ from:1, to:30 }], deadline:300, note:'南组巡护' }).day;
+  day = record(day, { revision:2, action:'reserve', claim:'C001', vehicle:'V1', slot:0, liters:200,
+    note:'北组全床' }).day;
+  day = record(day, { revision:3, action:'draw', id:'T0001', at:3, note:'井口装水' }).day;
+  day = record(day, { revision:4, action:'verify', at:5, left:'C001', right:'C002',
+    shared:{ N1:[{ from:1, to:20 }] }, note:'整片都是共同保苗' }).day;
+  const rows = deskSnapshot(day).claims;
+  const north = rows.find(row => row.id === 'C001');
+  assert.equal(north.status, 'merged');
+  assert.equal(north.demand, 0);
+  // 二十床共同保苗，北组的 200 升全部落在核定范围内，南组剩余 21–30 床仍待办。
+  const shared = rows.find(row => row.status === 'approved');
+  assert.equal(shared.demand, 200);
+  assert.equal(shared.loaded, 200);
+  assert.equal(shared.open, 0);
+  assert.equal(rows.find(row => row.id === 'C002').open, 100);
+  const mobile = vehicleSnapshot(day, 'V1').trip;
+  assert.equal(mobile.eligibility.pending, 200);
+  assert.equal(mobile.actions[0].max, 200);
+  assert.equal(mobile.eligibility.spare, 0);
+  const partial = record(day, { revision:5, action:'deliver', id:'T0001', at:40, actual:120,
+    note:'只浇一部分' }).day;
+  assert.equal(totals(partial).byClaim[shared.id].delivered, 120);
+  assert.equal(totals(partial).byClaim[shared.id].open, 80);
+  assert.equal(deskSnapshot(partial).figures.cargo, 80);
+  const settled = record(partial, { revision:6, action:'settle', id:'T0001', at:70, back:75,
+    note:'余水回井' }).day;
+  assert.equal(totals(settled).stock, 1320 - 120 - 5);
+  assert.equal(totals(settled).lost, 5);
+  assert.equal(totals(settled).ledgerWater, 1320);
 });

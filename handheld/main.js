@@ -6,6 +6,7 @@ const routes = {
   '/map': () => import('./slope-map.js'),
   '/settlement': () => import('./settlement-view.js'),
   '/history': () => import('./history-view.js'),
+  '/claims': () => import('./claims-view.js'),
 };
 const path = location.pathname;
 const sub = /^\/mobile\/([A-Z][0-9])$/.exec(path);
